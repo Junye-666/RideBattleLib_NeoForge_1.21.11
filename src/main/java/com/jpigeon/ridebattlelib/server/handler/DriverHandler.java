@@ -183,22 +183,48 @@ public class DriverHandler {
     @SubscribeEvent
     public static void onEquipmentChange(LivingEquipmentChangeEvent event) {
         if (!(event.getEntity() instanceof ServerPlayer player)) return;
-        // 是否处于变身状态
         if (!HenshinUtils.isTransformed(player)) return;
         RiderConfig config = RiderConfig.findActiveDriverConfig(player);
         if (config == null) return;
 
-        // 只关心骑士驱动器槽位
+        // 只关心当前骑士的驱动器槽位
         EquipmentSlot slot = event.getSlot();
         if (!isRiderDriverSlot(config, slot)) return;
 
         ItemStack from = event.getFrom();
+        ItemStack to = event.getTo();
 
-        // 如果试图移除驱动器
-        if (isRiderDriver(from)) {
+        // 原物品必须是骑士驱动器
+        if (!isRiderDriver(from)) return;
+
+        // 相同驱动器不需要解除变身
+        if (to.is(from.getItem())) return;
+
+        UUID uuid = player.getUUID();
+
+        // 防止恢复原始装备时重复触发解除变身
+        if (!EQUIPMENT_UNHENSHIN_IN_PROGRESS.add(uuid)) {
+            return;
+        }
+
+        try {
             HenshinSystem.getInstance().unHenshin(player);
+        } finally {
+            EQUIPMENT_UNHENSHIN_IN_PROGRESS.remove(uuid);
         }
     }
+
+    private record PendingManualRemoval(
+            EquipmentSlot slot,
+            ItemStack replacement
+    ) {
+    }
+
+    // 玩家 UUID -> 待处理的驱动器槽位变化
+    private static final Map<UUID, PendingManualRemoval> PENDING_MANUAL_REMOVAL = new ConcurrentHashMap<>();
+
+    // 防止解除变身过程中装备事件递归
+    private static final java.util.Set<UUID> EQUIPMENT_UNHENSHIN_IN_PROGRESS = ConcurrentHashMap.newKeySet();
 
     @SubscribeEvent
     public static void onItemPickup(ItemEntityPickupEvent.Pre event) {
@@ -207,7 +233,6 @@ public class DriverHandler {
             stack.shrink(stack.getCount());
         }
     }
-    private static final Map<UUID, EquipmentSlot> PENDING_MANUAL_REMOVAL = new ConcurrentHashMap<>();
 
     @SubscribeEvent
     public static void onUnhenshinPre(UnhenshinEvent.Pre event) {
@@ -226,8 +251,17 @@ public class DriverHandler {
         EquipmentSlot slot = config.getDriverSlot();
         ItemStack inSlot = player.getItemBySlot(slot);
 
+        // 驱动器已经被移除或替换
         if (inSlot.isEmpty() || !inSlot.is(driverItem)) {
-            PENDING_MANUAL_REMOVAL.put(uuid, slot);
+            // 保存玩家实际放入槽位的新物品
+            // 可能是其他骑士驱动器，也可能是普通盔甲
+            PENDING_MANUAL_REMOVAL.put(
+                    uuid,
+                    new PendingManualRemoval(
+                            slot,
+                            inSlot.copy()
+                    )
+            );
         }
     }
 
@@ -235,19 +269,34 @@ public class DriverHandler {
     public static void onUnhenshinPost(UnhenshinEvent.Post event) {
         Player player = event.getPlayer();
         UUID uuid = player.getUUID();
-        EquipmentSlot slot = PENDING_MANUAL_REMOVAL.remove(uuid);
 
-        // 非手动脱解除 → 保留 restore 结果
-        if (slot == null) return;
+        PendingManualRemoval pending = PENDING_MANUAL_REMOVAL.remove(uuid);
+        // 不是手动移除驱动器
+        if (pending == null) return;
+
         if (player.level().isClientSide()) return;
-
         RiderConfig config = RiderRegistry.getRider(event.getRiderId());
         if (config == null) return;
         Item driverItem = config.getDriverItem();
         if (driverItem == null || driverItem == Items.AIR) return;
 
-        // restoreOriginalGear 刚把驱动器塞回驱动槽 → 清空。
-        // 玩家自己的驱动器不会丢。
+        EquipmentSlot slot = pending.slot();
+        ItemStack replacement = pending.replacement();
+
+        // 情况一：玩家换上了其他物品
+        // 保留玩家刚刚装备的新物品
+        if (!replacement.isEmpty()) {
+            player.setItemSlot(
+                    slot,
+                    replacement.copy()
+            );
+            RideBattleAPI.getArmorManager().syncEquipment(player);
+
+            return;
+        }
+
+        // 情况二：玩家真正移除了驱动器
+        // 清除恢复装备时重新放回的旧驱动器
         ItemStack inSlot = player.getItemBySlot(slot);
         if (!inSlot.isEmpty() && inSlot.is(driverItem)) {
             player.setItemSlot(slot, ItemStack.EMPTY);
