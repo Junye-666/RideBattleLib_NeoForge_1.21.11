@@ -130,10 +130,12 @@ public class HenshinSystem {
         UnhenshinEvent.Pre pre = new UnhenshinEvent.Pre(player, session, isPenalty);
         if (NeoForge.EVENT_BUS.post(pre).isCanceled()) return;
 
+        float healthRatio = captureHealthRatio(player);
         config.getHenshinStrategy().unHenshin(player, session);
         transitionToState(player, HenshinState.IDLE, null);
         syncState(player);
         NeoForge.EVENT_BUS.post(new UnhenshinEvent.Post(player, session, isPenalty));
+        restoreHealthRatio(player, healthRatio);
     }
 
     /**
@@ -267,11 +269,13 @@ public class HenshinSystem {
         FormConfig form = RiderRegistry.getForm(formId);
         if (form == null) return false;
 
+        float healthRatio = captureHealthRatio(player);
         config.getHenshinStrategy().performHenshin(player, config, formId);
         transitionToState(player, HenshinState.TRANSFORMED, formId);
         syncState(player);
 
         NeoForge.EVENT_BUS.post(new HenshinEvent.Post(player, riderId, formId));
+        restoreHealthRatio(player, healthRatio);
         return true;
     }
 
@@ -294,12 +298,26 @@ public class HenshinSystem {
         Identifier oldFormId = session.formId();
         if (newFormId.equals(oldFormId)) return;
 
+        float healthRatio = captureHealthRatio(player);
         config.getHenshinStrategy().performFormSwitch(player, session, newFormId);
 
         FormSwitchEvent.Post post = new FormSwitchEvent.Post(player, oldFormId, newFormId);
         NeoForge.EVENT_BUS.post(post);
 
+        restoreHealthRatio(player, healthRatio);
         syncState(player);
+    }
+
+    private static float captureHealthRatio(Player player) {
+        float maxHealth = player.getMaxHealth();
+        if (maxHealth <= 0.0F) return 1.0F;
+        return Math.clamp(player.getHealth() / maxHealth, 0.0F, 1.0F);
+    }
+
+    private static void restoreHealthRatio(Player player, float healthRatio) {
+        float maxHealth = player.getMaxHealth();
+        if (maxHealth <= 0.0F) return;
+        player.setHealth(maxHealth * healthRatio);
     }
 
     //====================检查方法====================
